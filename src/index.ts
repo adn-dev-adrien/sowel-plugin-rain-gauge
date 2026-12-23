@@ -172,13 +172,23 @@ class RainGaugePlugin implements IntegrationPlugin {
     const mqttClientId = `${baseClientId}-${Math.random().toString(36).slice(2, 8)}`;
 
     try {
-      this.mqtt = new MqttConnector(
+      const connector = new MqttConnector(
         mqttUrl,
         { username: mqttUsername, password: mqttPassword, clientId: mqttClientId },
         this.eventBus,
         this.logger,
         INTEGRATION_ID,
+        // Follow the real socket for the plugin's whole life: a broker that is
+        // down at boot connects seconds later, and a one-shot read would leave
+        // the status on "disconnected" for good.
+        (connected) => {
+          // Ignore a connector this plugin no longer owns, and never resurrect
+          // a start() that failed.
+          if (this.mqtt !== connector || this.status === "error") return;
+          this.status = connected ? "connected" : "disconnected";
+        },
       );
+      this.mqtt = connector;
       await this.mqtt.connect();
 
       this.engine = new RainGaugeEngine(
@@ -195,6 +205,7 @@ class RainGaugePlugin implements IntegrationPlugin {
       );
       this.engine.start();
 
+      // Best-effort snapshot: the callback above corrects it once the broker answers.
       this.status = this.mqtt.isConnected() ? "connected" : "disconnected";
       this.logger.info("Rain gauge plugin started");
     } catch (err) {

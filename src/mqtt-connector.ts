@@ -8,6 +8,9 @@
 import mqtt, { type MqttClient, type IClientOptions } from "mqtt";
 
 export type MessageHandler = (topic: string, payload: Buffer) => void;
+/** Called every time the live connection state changes, both up and down, so the
+ *  caller's status follows the socket instead of a snapshot taken at start. */
+export type StatusHandler = (connected: boolean) => void;
 
 interface Logger {
   info(obj: Record<string, unknown>, msg: string): void;
@@ -27,6 +30,7 @@ export class MqttConnector {
   private url: string;
   private options: IClientOptions;
   private handlers: Map<string, MessageHandler[]> = new Map();
+  private onStatusChange?: StatusHandler;
 
   constructor(
     url: string,
@@ -34,6 +38,7 @@ export class MqttConnector {
     eventBus: EventBus,
     logger: Logger,
     integrationId: string,
+    onStatusChange?: StatusHandler,
   ) {
     this.url = url;
     this.options = {
@@ -46,6 +51,7 @@ export class MqttConnector {
     this.eventBus = eventBus;
     this.logger = logger;
     this.integrationId = integrationId;
+    this.onStatusChange = onStatusChange;
   }
 
   async connect(): Promise<void> {
@@ -63,6 +69,10 @@ export class MqttConnector {
       this.client.on("connect", () => {
         this.logger.info({ url: this.url }, "MQTT connected");
         this.eventBus.emit({ type: "system.integration.connected", integrationId: this.integrationId });
+        // A subscribe() made while offline (broker not up yet at boot) never
+        // reaches the broker and mqtt.js does not retry it: replay them all.
+        this.resubscribeAll();
+        this.onStatusChange?.(true);
         doResolve();
       });
 
@@ -73,11 +83,13 @@ export class MqttConnector {
       this.client.on("disconnect", () => {
         this.logger.warn({ url: this.url }, "MQTT disconnected");
         this.eventBus.emit({ type: "system.integration.disconnected", integrationId: this.integrationId });
+        this.onStatusChange?.(false);
       });
 
       this.client.on("offline", () => {
         this.logger.warn({ url: this.url }, "MQTT offline");
         this.eventBus.emit({ type: "system.integration.disconnected", integrationId: this.integrationId });
+        this.onStatusChange?.(false);
       });
 
       this.client.on("error", (err) => {
@@ -101,7 +113,18 @@ export class MqttConnector {
   subscribe(topicPattern: string, handler: MessageHandler): void {
     if (!this.handlers.has(topicPattern)) this.handlers.set(topicPattern, []);
     this.handlers.get(topicPattern)!.push(handler);
-    if (this.client) {
+    // Offline, resubscribeAll() picks this pattern up on the next real "connect".
+    if (this.client?.connected) {
+      this.client.subscribe(topicPattern, (err) => {
+        if (err)
+          this.logger.error({ err, topic: topicPattern } as Record<string, unknown>, "Subscribe error");
+      });
+    }
+  }
+
+  private resubscribeAll(): void {
+    if (!this.client) return;
+    for (const topicPattern of this.handlers.keys()) {
       this.client.subscribe(topicPattern, (err) => {
         if (err)
           this.logger.error({ err, topic: topicPattern } as Record<string, unknown>, "Subscribe error");
